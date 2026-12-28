@@ -14,7 +14,8 @@ To use the program, run `python -m dbr [COMMAND]` or `dbr [COMMAND]`. Adding `-h
 usage: Dumb Badge(s) Remover [-h] [--version] [--file FILE] [--badge BADGE_ID]
                              [--place PLACE_ID] [--user USER_ID]
                              [--group GROUP_ID] [--mgs-id MGS_ID]
-                             [--env-file ENV_FILE] [--rbx-token RBX_TOKEN]
+                             [--env-file ENV_FILE] [--rbx-token RBX_TOKEN |
+                             --api-key API_KEY] [--api-key-from-token]
                              [--download-mgs-invalid-list]
                              [--download-badge-spam-lists]
                              [--use-bor-badge-database]
@@ -25,7 +26,7 @@ usage: Dumb Badge(s) Remover [-h] [--version] [--file FILE] [--badge BADGE_ID]
 
 Removes Roblox badges very quickly
 
-There are 16 arguments available.
+There are 18 arguments available.
 
 options:
   -h, --help            show this help message and exit
@@ -52,6 +53,12 @@ options:
                         DO NOT SHARE YOUR ROBLOX TOKEN WITH ANYONE! More info
                         can be found here:
                         https://ro.py.jmk.gg/dev/tutorials/roblosecurity/
+  --api-key, -k API_KEY
+                        Roblox Open Cloud API key with the `badge:delete`
+                        scope. Inventory lookups also require `badge:read`.
+  --api-key-from-token  When authenticating with --rbx-token, create a
+                        temporary badge:delete key for up to 24 hours and
+                        remove it on exit. Ignored for inventory scans.
   --download-mgs-invalid-list
                         Download MetaGamerScore's list of Roblox games that
                         were detected as problematic. May contain games that
