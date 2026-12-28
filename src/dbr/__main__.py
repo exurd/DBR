@@ -88,15 +88,13 @@ def get_parser() -> argparse.ArgumentParser:
                              https://ro.py.jmk.gg/dev/tutorials/roblosecurity/""")
     auth.add_argument("--api-key", "-k", default=None,
                         help="""Roblox Open Cloud API key with the
-                             `badge:delete` (and optionally `badge:read`)
-                             scope. Safer and faster than using a
-                             .ROBLOSECURITY token.""")
+                             `badge:delete` scope. Inventory lookups also
+                             require `badge:read`.""")
     parser.add_argument("--api-key-from-token", action="store_true",
                         help="""When authenticating with --rbx-token,
-                             automatically create/regenerate a scoped Open
-                             Cloud API key (badge:read, badge:delete) for
-                             faster requests (falls back to cookie auth if
-                             unavailable).""")
+                             create a temporary badge:delete key for up to
+                             24 hours and remove it on exit. Ignored for
+                             inventory scans.""")
 
     # related to downloading lists
     parser.add_argument("--download-mgs-invalid-list", action="store_true",
@@ -216,22 +214,29 @@ def main(args=None):
     if args.check_inventory is not None and rbx_token is None:
         parser.error("--check-inventory requires --rbx-token (or RBX_TOKEN in .env); Roblox does not support API keys for this endpoint")
 
-    from .modules import remover
+    from .modules import cloud_keys, remover
     if remover.init_request_session(
         user_agent,
         rbx_token=rbx_token,
         api_key=api_key,
-        auto_api_key=args.api_key_from_token,
     ) is False:
         print("Exiting.")
         sys.exit(1)
 
-    if args.check_inventory:
+    if args.check_inventory is not None:
         from .modules.spam_scanner import scan_inventory
         if scan_inventory(args.check_inventory):
             sys.exit(0)
         sys.exit(1)
     
+    try:
+        with remover.temporary_api_key(args.api_key_from_token):
+            run_removals(args, parser, remover)
+    except (remover.RemovalError, cloud_keys.KeyFailure) as error:
+        sys.exit(str(error))
+
+
+def run_removals(args, parser, remover):
     remover.init_variables(
         use_bor=args.use_bor_badge_database,
         thread_count=args.delete_threads
