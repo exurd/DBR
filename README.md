@@ -82,7 +82,13 @@ options:
 ```
 
 ## Configuration
-To be able to delete badges, you will need to authenticate yourself with a ROBLOSECURITY token. To export your token, [read the ro.py's page](https://ro.py.jmk.gg/v2.0.0/tutorials/roblosecurity/) on the topic. BE VERY CAREFUL WHEN USING THE TOKEN!
+To be able to delete badges, you can authenticate with either a **Roblox Open Cloud API Key** (recommended) or a legacy `.ROBLOSECURITY` token.
+
+### Option 1: Open Cloud API Key (Recommended)
+Create an Open Cloud API key in the [Roblox Creator Dashboard](https://create.roblox.com/dashboard/credentials) with the **`badge:delete`** (and optionally **`badge:read`** for faster game badge lookups) permissions and pass it with `--api-key [KEY]` (or `RBX_API_KEY` in `.env`).
+
+### Option 2: `.ROBLOSECURITY` Token (Legacy)
+To export your token, [read the ro.py's page](https://ro.py.jmk.gg/v2.0.0/tutorials/roblosecurity/) on the topic. You can optionally pass `--use-api-key` alongside `--rbx-token` to automatically create/regenerate a scoped `badge:read` + `badge:delete` Open Cloud API key for faster requests (falling back to cookie auth if unavailable). BE VERY CAREFUL WHEN USING THE TOKEN!
 
 **DO NOT SHARE IT WITH ANYONE!**
 

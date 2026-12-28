@@ -9,7 +9,10 @@ import threading
 import time
 import traceback
 
-from . import data_save
+from contextlib import contextmanager
+from urllib.parse import quote
+
+from . import cloud_keys, data_save
 from .get_request_url import get_request_url
 from .bor_database_handler import get_bor_universe_info
 
@@ -32,6 +35,8 @@ def print_thread_safe(message):
 
 NUM_THREADS = 2
 USE_BOR_UNIVERSE_API = False
+API_KEY = None
+API_KEY_HAS_BADGE_READ = False
 
 
 def init_variables(use_bor=False, thread_count=2):
@@ -46,6 +51,16 @@ def init_variables(use_bor=False, thread_count=2):
         print("Using BoR Database API; requests may take a long time to be processed...")
 
     NUM_THREADS = int(thread_count)
+    if NUM_THREADS > 10:
+        pool_adapter = requests.adapters.HTTPAdapter(
+            pool_connections=NUM_THREADS,
+            pool_maxsize=NUM_THREADS,
+            max_retries=5,
+        )
+        requestSession.mount('https://', pool_adapter)
+        requestSession.mount('http://', pool_adapter)
+        apiKeySession.mount('https://', pool_adapter)
+        apiKeySession.mount('http://', pool_adapter)
 
 
 requestSession = requests.Session()
@@ -53,6 +68,10 @@ adapter = requests.adapters.HTTPAdapter(max_retries=5)
 requestSession.mount('https://', adapter)
 requestSession.mount('http://', adapter)
 requestSession.headers['Referer'] = "https://www.roblox.com"
+
+apiKeySession = requests.Session()
+apiKeySession.mount('https://', adapter)
+apiKeySession.mount('http://', adapter)
 
 
 def get_user_from_token() -> dict:
@@ -79,19 +98,76 @@ def validate_csrf() -> str:
     return req.headers["X-CSRF-Token"]
 
 
-def init_request_session(user_agent=None, rbx_token=None):
+class RemovalError(Exception):
+    """Stop the job before an incomplete place is cached."""
+
+
+@contextmanager
+def temporary_api_key(enabled):
+    """Keep the cookie for inventory reads and use the temporary key for deletion."""
+    global API_KEY
+    if not enabled:
+        yield
+        return
+
+    with cloud_keys.temporary_key(requestSession, apiKeySession, USER_ID) as secret:
+        try:
+            API_KEY = secret
+            apiKeySession.headers["x-api-key"] = secret
+            yield
+        finally:
+            API_KEY = None
+            apiKeySession.headers.pop("x-api-key", None)
+
+
+def get_badge_read_session() -> requests.Session:
     """
-    Initializes the request session with user agent and cookies.
+    Returns `apiKeySession` (with `x-api-key`) when an API key with `badge:read`
+    is active, otherwise falls back to `requestSession`.
+    """
+    if API_KEY is not None and API_KEY_HAS_BADGE_READ:
+        return apiKeySession
+    return requestSession
+
+
+def init_request_session(user_agent=None, rbx_token=None, api_key=None):
+    """
+    Initializes the request session with user agent and authentication
+    (Open Cloud API key or .ROBLOSECURITY cookie).
     """
     global USER_ID
+    global API_KEY
+    global API_KEY_HAS_BADGE_READ
+    global _owned_badges
+    _owned_badges = None
 
     if user_agent is not None:
         requestSession.headers["User-Agent"] = str(user_agent)
+        apiKeySession.headers["User-Agent"] = str(user_agent)
+
+    if api_key is not None:
+        requestSession.cookies.pop(".ROBLOSECURITY", None)
+        requestSession.headers.pop("X-CSRF-Token", None)
+        apiKeySession.headers.pop("x-api-key", None)
+
+        try:
+            USER_ID, API_KEY_HAS_BADGE_READ = cloud_keys.validate_key(apiKeySession, api_key)
+        except cloud_keys.KeyFailure as error:
+            print(error)
+            return False
+
+        API_KEY = str(api_key)
+        apiKeySession.headers["x-api-key"] = API_KEY
+        return True
+
+    API_KEY = None
+    API_KEY_HAS_BADGE_READ = False
+    apiKeySession.headers.pop("x-api-key", None)
 
     if rbx_token is not None:
         requestSession.cookies[".ROBLOSECURITY"] = str(rbx_token)
     else:
-        print("Roblox Token was not specified.")
+        print("Neither Roblox API key nor Roblox Token was specified.")
         return False
 
     try:
@@ -108,6 +184,7 @@ def init_request_session(user_agent=None, rbx_token=None):
     else:
         print("The User ID could not be found from the token. Please check if the specified Roblox token is correct.")
         return False
+
     return True
 
 
@@ -126,7 +203,10 @@ def delete_request_url(url, retry_amount=8, accept_forbidden=False, accept_not_f
             print(f"Attempt {tries}...")
         tries += 1
         try:
-            response = requestSession.delete(url)
+            if API_KEY is not None:
+                response = apiKeySession.delete(url, headers={"x-api-key": API_KEY}, allow_redirects=False)
+            else:
+                response = requestSession.delete(url)
             print(f"Response Status Code: {response.status_code}")
             sc = response.status_code
             if sc in (200, 302):
@@ -147,6 +227,9 @@ def delete_request_url(url, retry_amount=8, accept_forbidden=False, accept_not_f
             return False
         except requests.exceptions.HTTPError:
             if sc in (403, 419):  # Forbidden (Roblox sends 403 for some requests that need a CSRF token), Page Expired
+                if API_KEY is not None:
+                    print("Forbidden (403). Check that your API key has the `badge:delete` scope.")
+                    return response
                 print("Token Validation Failed. Re-validating...")
                 # validate_csrf()
             elif sc == 400:
@@ -154,7 +237,7 @@ def delete_request_url(url, retry_amount=8, accept_forbidden=False, accept_not_f
             elif sc == 429:  # Too Many Requests
                 print("Too many requests!")
             elif sc == 401:  # Unauthorized
-                return None
+                return response
         except requests.exceptions.RequestException as e:
             print(f"Request failed: {e}")
             return False
@@ -180,10 +263,49 @@ def _chunks(lst, n):
         yield lst[i:i + n]
 
 
-def check_badges_in_inventory(badges, badge_list=[], retry_amount=2):
+_owned_badges = None
+
+
+def _key_inventory():
+    """The awarded-dates endpoint requires a cookie. Read all pages before deleting."""
+    if not API_KEY_HAS_BADGE_READ:
+        raise RemovalError("Inventory lookups require badge:read or a Roblox token.")
+    url = f"https://badges.roblox.com/v1/users/{USER_ID}/badges?limit=100&sortOrder=Asc"
+    owned = set()
+    seen = set()
+    cursor = None
+    while True:
+        page_url = url if cursor is None else url + "&cursor=" + quote(cursor, safe="")
+        try:
+            response = apiKeySession.get(page_url, timeout=30, allow_redirects=False)
+            if response.status_code != 200:
+                raise RemovalError(f"Inventory lookup failed (HTTP {response.status_code}).")
+            page = response.json()
+            if not isinstance(page["data"], list) or page.get("errors"):
+                raise ValueError
+            owned.update(int(item["id"]) for item in page["data"])
+            cursor = page["nextPageCursor"]
+            if cursor is None:
+                return owned
+            if not isinstance(cursor, str) or not cursor or cursor in seen:
+                raise ValueError
+            seen.add(cursor)
+        except (requests.RequestException, ValueError, KeyError, TypeError):
+            raise RemovalError("Could not read the complete badge inventory.") from None
+
+
+def check_badges_in_inventory(badges, badge_list=None, retry_amount=2):
     """
     Checks user inventory for a list of badges.
     """
+    global _owned_badges
+    if API_KEY and ".ROBLOSECURITY" not in requestSession.cookies:
+        if _owned_badges is None:
+            _owned_badges = _key_inventory()
+        return [int(b) for b in dict.fromkeys(badges) if int(b) in _owned_badges]
+
+    if badge_list is None:
+        badge_list = []
     badges = list(set(badges))  # dedupe list
     if len(badges) > 100:
         for b_chunk in _chunks(badges, 100):
@@ -192,8 +314,13 @@ def check_badges_in_inventory(badges, badge_list=[], retry_amount=2):
 
     for _ in range(retry_amount):
         badge_check = get_request_url(f"https://badges.roblox.com/v1/users/{str(USER_ID)}/badges/awarded-dates?badgeIds={','.join(badges)}", requestSession=requestSession)  # shows awarded badges en masse; easy!
-        if badge_check.ok:
-            badge_check = badge_check.json()
+        if isinstance(badge_check, requests.Response) and badge_check.status_code == 200:
+            try:
+                badge_check = badge_check.json()
+                if badge_check.get("errors") or not isinstance(badge_check.get("data"), list):
+                    raise ValueError
+            except (ValueError, AttributeError):
+                raise RemovalError("Invalid awarded badge response.") from None
             if badge_check["data"] == []:
                 return []
 
@@ -202,7 +329,7 @@ def check_badges_in_inventory(badges, badge_list=[], retry_amount=2):
                 badge_list.append(badge_id)
             return badge_list
         time.sleep(3)
-    return []
+    raise RemovalError("Could not check awarded badges. Place was not cached.")
 
 
 def delete_badge(badge_id):
@@ -221,21 +348,35 @@ def delete_badge(badge_id):
         # try:
         response = delete_request_url(url)
 
-        if response.status_code == 200:
+        if not isinstance(response, requests.Response):
+            print_thread_safe(f"Badge {badge_id} removal request failed.")
+            time.sleep(5)
+        elif response.status_code == 200:
             print_thread_safe(f"Badge {badge_id} was succesfully removed.")
-            attempts = 3
-            time.sleep(.75)
+            if API_KEY is None:
+                time.sleep(.75)
+            if _owned_badges is not None:
+                _owned_badges.discard(int(badge_id))
+            return
         elif response.status_code == 404:
             print_thread_safe(f"Badge {badge_id} is invalid or does not exist.")
             attempts = 3
-            time.sleep(.75)
+            if API_KEY is None:
+                time.sleep(.75)
         elif response.status_code == 403:
-            print_thread_safe("Token Validation Failed. Re-validating...")
-            time.sleep(5)
-            requestSession.headers["X-CSRF-Token"] = validate_csrf()
+            if API_KEY is not None:
+                print_thread_safe("Forbidden (403). Check that your API key has the `badge:delete` scope.")
+                attempts = 3
+            else:
+                print_thread_safe("Token Validation Failed. Re-validating...")
+                time.sleep(5)
+                requestSession.headers["X-CSRF-Token"] = validate_csrf()
         elif response.status_code == 401:
             print_thread_safe("Authorization has been denied for this request.")
-            time.sleep(5)
+            if API_KEY is not None:
+                attempts = 3
+            else:
+                time.sleep(5)
         else:
             print_thread_safe("Badge removal failed.")
             print_thread_safe(f"Response: {response.status_code}, {response.text}")
@@ -245,12 +386,15 @@ def delete_badge(badge_id):
         #     time.sleep(10)
         #     validate()
         attempts += 1
+    raise RemovalError(f"Failed to remove badge {badge_id}.")
 
 
 def batch_delete_badges(badges=[]):
     if badges != []:
         with concurrent.futures.ThreadPoolExecutor(max_workers=NUM_THREADS) as executor:
-            executor.map(delete_badge, badges)
+            # Consume the iterator so worker failures reach the cache callers.
+            for _ in executor.map(delete_badge, badges):
+                pass
 
 
 def delete_from_game(place_id):
@@ -281,7 +425,7 @@ def delete_from_game(place_id):
                 batch_delete_badges(awarded_badges)
                 return True
 
-            universebadges_req = get_request_url(f"https://badges.roblox.com/v1/universes/{str(universe_id)}/badges?limit=100&sortOrder=Asc", requestSession=requestSession)
+            universebadges_req = get_request_url(f"https://badges.roblox.com/v1/universes/{str(universe_id)}/badges?limit=100&sortOrder=Asc", requestSession=get_badge_read_session())
             if universebadges_req.ok:
                 universebadges_json = universebadges_req.json()
                 if 'data' not in universebadges_json:
@@ -321,7 +465,7 @@ def delete_from_game(place_id):
                     else:
                         print("Checking next page of badges...")
                         time.sleep(3)
-                        universebadges_json = get_request_url(f"https://badges.roblox.com/v1/universes/{str(universe_id)}/badges?limit=100&sortOrder=Asc&cursor={universebadges_json['nextPageCursor']}", requestSession=requestSession).json()
+                        universebadges_json = get_request_url(f"https://badges.roblox.com/v1/universes/{str(universe_id)}/badges?limit=100&sortOrder=Asc&cursor={universebadges_json['nextPageCursor']}", requestSession=get_badge_read_session()).json()
     else:
         print("Error! [", universe_req, "]")
     return False
@@ -356,7 +500,8 @@ def delete_from_player(player_id):
 
                     print("⌄⌄⌄⌄⌄⌄⌄⌄⌄⌄⌄⌄⌄⌄")
                     print("--------------")
-                    delete_from_game(root_place_id)
+                    if not delete_from_game(root_place_id):
+                        raise RemovalError(f"Failed to process place {root_place_id}.")
                     print("--------------")
                     print("^^^^^^^^^^^^^^")
                     data_save.CHECKED_PLACES.append(root_place_id)
@@ -408,7 +553,8 @@ def delete_from_group(group_id):
                     else:
                         print("⌄⌄⌄⌄⌄⌄⌄⌄⌄⌄⌄⌄⌄⌄")
                         print("--------------")
-                        delete_from_game(root_place_id)
+                        if not delete_from_game(root_place_id):
+                            raise RemovalError(f"Failed to process place {root_place_id}.")
                         print("--------------")
                         print("^^^^^^^^^^^^^^")
                         data_save.CHECKED_PLACES.append(root_place_id)
@@ -448,7 +594,13 @@ def delete_from_text_file(lines):
             if str.lower(check[0]) == "badges":
                 badge_id = int(check[1])
 
+                if API_KEY and ".ROBLOSECURITY" not in requestSession.cookies:
+                    if check_badges_in_inventory([badge_id]):
+                        delete_badge(badge_id)
+                    continue
                 user_check = get_request_url(f"https://inventory.roblox.com/v1/users/{str(USER_ID)}/items/2/{str(badge_id)}/is-owned", requestSession=requestSession)
+                if not user_check or user_check.text not in ("true", "false"):
+                    raise RemovalError(f"Could not check ownership of badge {badge_id}.")
                 if user_check.text == "true":
                     delete_badge(badge_id)
 
@@ -459,7 +611,8 @@ def delete_from_text_file(lines):
                     print("Already checked place, skipping...")
                     continue
 
-                delete_from_game(place_id)
+                if not delete_from_game(place_id):
+                    raise RemovalError(f"Failed to process place {place_id}.")
 
                 data_save.CHECKED_PLACES.append(place_id)
                 data_save.save_data(data_save.CHECKED_PLACES, "checked_places.json")
