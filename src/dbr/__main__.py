@@ -79,18 +79,19 @@ def get_parser() -> argparse.ArgumentParser:
                               without cluttering the terminal or risking
                               important tokens. More information on .env files
                               can be found in the README.""")
-    parser.add_argument("--rbx-token", "-t", default=None,
+    auth = parser.add_mutually_exclusive_group()
+    auth.add_argument("--rbx-token", "-t", default=None,
                         help=""".ROBLOSECURITY token. By using this option, you
                              agree that this is your unique token and not anyone
                              else's. DO NOT SHARE YOUR ROBLOX TOKEN WITH ANYONE!
                              More info can be found here:
                              https://ro.py.jmk.gg/dev/tutorials/roblosecurity/""")
-    parser.add_argument("--api-key", "-k", default=None,
+    auth.add_argument("--api-key", "-k", default=None,
                         help="""Roblox Open Cloud API key with the
                              `badge:delete` (and optionally `badge:read`)
                              scope. Safer and faster than using a
                              .ROBLOSECURITY token.""")
-    parser.add_argument("--use-api-key", action="store_true",
+    parser.add_argument("--api-key-from-token", action="store_true",
                         help="""When authenticating with --rbx-token,
                              automatically create/regenerate a scoped Open
                              Cloud API key (badge:read, badge:delete) for
@@ -187,18 +188,27 @@ def main(args=None):
     if env_file is not None:
         print(f"Loading .env file [{args.env_file}]...")
         data = load_env_file(env_file)
-        if rbx_token == parser.get_default("rbx_token"):
-            if "RBX_TOKEN" in data and data["RBX_TOKEN"] != "":
-                rbx_token = data["RBX_TOKEN"]
-        if api_key == parser.get_default("api_key"):
-            if "RBX_API_KEY" in data and data["RBX_API_KEY"] != "":
-                api_key = data["RBX_API_KEY"]
+
+        env_rbx_token = data.get("RBX_TOKEN") or None
+        env_api_key = data.get("RBX_API_KEY") or None
+
+        if env_api_key and env_rbx_token:
+            parser.error("specify either RBX_API_KEY or RBX_TOKEN in the .env file, not both.")
+
+        # arguments take priority
+        if rbx_token is None and api_key is None:
+            rbx_token = env_rbx_token
+            api_key = env_api_key
+
         if user_agent == parser.get_default("user_agent"):
             if "USER_AGENT" in data and data["USER_AGENT"] != "":
                 user_agent = data["USER_AGENT"]
 
     if all(val is None for val in [rbx_token, api_key]):
         parser.error("the following arguments are required to continue: --api-key, --rbx-token, or --env-file containing `RBX_API_KEY=` / `RBX_TOKEN=`")
+
+    if args.api_key_from_token and rbx_token is None:
+        parser.error("--api-key-from-token requires --rbx-token or RBX_TOKEN in the .env file.")
 
     if all(val is None for val in [args.file, args.user, args.group, args.place, args.badge, args.mgs_id, args.check_inventory]):
         parser.error("the following arguments are required to continue: --file, --user, --group, --place, --badge, --mgs-id or --check-inventory")
@@ -211,7 +221,7 @@ def main(args=None):
         user_agent,
         rbx_token=rbx_token,
         api_key=api_key,
-        auto_api_key=args.use_api_key,
+        auto_api_key=args.api_key_from_token,
     ) is False:
         print("Exiting.")
         sys.exit(1)
