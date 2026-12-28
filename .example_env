@@ -2,7 +2,13 @@
 # 2. Change the settings below
 # 3. Specify the .env when running the program ("--env-file, -e ENV_FILE")
 #
-# Roblox Token:
+# Open Cloud API Key (Recommended):
+# Create an API key on the Roblox Creator Dashboard with the `badge:delete`
+# permission (and optionally `badge:read` for faster game badge lookups):
+# https://create.roblox.com/dashboard/credentials
+RBX_API_KEY=""
+
+# Roblox Token (Legacy):
 # THIS PROGRAM DOES NOT AUTOMATICALLY GRAB YOUR ROBLOX TOKEN FOR YOU!
 # Be careful on scripts that "automatically" find your token;
 # it takes one backdoor for your account to be stolen!
